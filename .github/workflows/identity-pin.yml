@@ -9,19 +9,63 @@ on:
     - cron: "17 6 * * *"
   workflow_dispatch:
 
+concurrency:
+  group: identity-pin-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
 
 jobs:
   pin:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
         with:
           toolchain: 1.99.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo test -p fastcord-discord --lib --locked live_version_chain -- --ignored --nocapture
+      - name: Check public version manifests
+        id: check
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/identity-pin.log"
+          set +e
+          cargo test -p fastcord-discord --lib --locked -- \
+            --ignored --nocapture --exact gateway::profile::tests::live_version_chain_matches_the_pin 2>&1 | tee "$log"
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          test "${statuses[1]}" -eq 0
+          python3 .github/scripts/identity-pin-result.py "${statuses[0]}" "$log" >> "$GITHUB_OUTPUT"
+      - name: Look up previously reported drift
+        if: steps.check.outputs.drift != ''
+        id: reported
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/identity-pin-reported
+          key: identity-pin-v1-${{ hashFiles('crates/fastcord-discord/src/gateway/profile.rs') }}-${{ steps.check.outputs.drift }}
+          lookup-only: true
+      - name: Record new drift before alerting
+        if: steps.check.outputs.drift != '' && steps.reported.outputs.cache-hit != 'true'
+        shell: bash
+        run: touch "$RUNNER_TEMP/identity-pin-reported"
+      - name: Save previously reported drift
+        if: steps.check.outputs.drift != '' && steps.reported.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/identity-pin-reported
+          key: ${{ steps.reported.outputs.cache-primary-key }}
+      - name: Alert on new external drift
+        if: steps.check.outputs.drift != '' && steps.reported.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          echo '::error::Public version pins changed; review the manifest check above.'
+          exit 1
+      - name: Summarize known drift
+        if: steps.reported.outputs.cache-hit == 'true'
+        shell: bash
+        run: echo 'Previously reported version drift persists; see the manifest check above.' >> "$GITHUB_STEP_SUMMARY"
