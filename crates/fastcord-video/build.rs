@@ -91,6 +91,9 @@ fn build_dav1d(target_os: &str) {
         .unpack(&out)
         .expect("unpacking pinned dav1d source");
     let source = out.join(DAV1D_ROOT);
+    if target_os == "windows" && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        guard_dav1d_msvc_include_next(&source);
+    }
     configure_dav1d(&out, target_os);
     let mut base = native_compiler(&source, &out, target_os);
     for name in BASE_SOURCES {
@@ -117,6 +120,32 @@ fn build_dav1d(target_os: &str) {
     if target_os != "windows" {
         println!("cargo:rustc-link-lib=pthread");
     }
+}
+
+/// MSVC 14.52 rejects the undefined function-like `__has_include_next` even
+/// when the left-hand operand of the preprocessor condition is false. Probe
+/// it only in clang-cl; ordinary cl.exe keeps dav1d's Interlocked atomics.
+/// Apply this to the freshly extracted source only, not the pinned archive.
+fn guard_dav1d_msvc_include_next(source: &Path) {
+    let header = source.join("include/compat/msvc/stdatomic.h");
+    let contents = fs::read_to_string(&header).expect("reading dav1d MSVC atomics header");
+    let original = "#if defined(__clang__) && __has_include_next(<stdatomic.h>)";
+    let guarded = concat!(
+        "#if defined(__clang__)\n",
+        "#  if __has_include_next(<stdatomic.h>)\n",
+        "#    define FASTCORD_DAV1D_USE_CLANG_STDATOMIC 1\n",
+        "#  endif\n",
+        "#endif\n",
+        "#if defined(FASTCORD_DAV1D_USE_CLANG_STDATOMIC)\n",
+        "#  undef FASTCORD_DAV1D_USE_CLANG_STDATOMIC",
+    );
+    assert_eq!(
+        contents.matches(original).count(),
+        1,
+        "unexpected dav1d atomics header"
+    );
+    fs::write(&header, contents.replace(original, guarded))
+        .expect("patching dav1d MSVC atomics header");
 }
 
 /// Links the Linux VA-API runtime. Nothing is compiled from the pinned
